@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -139,22 +138,8 @@ func TestConnectionRetryDecisionCases(t *testing.T) {
 func TestServiceHelpers(t *testing.T) {
 	t.Parallel()
 
-	if index := initialEdgeAddrIndex(3, 2); index != 1 {
-		t.Fatalf("unexpected initial edge index %d", index)
-	}
-	if index := rotateEdgeAddrIndex(1, 3); index != 2 {
-		t.Fatalf("unexpected rotated edge index %d", index)
-	}
 	if got := effectiveHAConnections(4, 2); got != 2 {
 		t.Fatalf("unexpected effective HA %d", got)
-	}
-
-	regions := [][]*EdgeAddr{
-		{{UDP: net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:1"))}},
-		{{UDP: net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:2"))}},
-	}
-	if flattened := flattenRegions(regions); len(flattened) != 2 {
-		t.Fatalf("unexpected flattened regions %#v", flattened)
 	}
 
 	backoff := backoffDuration(20)

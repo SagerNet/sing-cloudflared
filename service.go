@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
@@ -260,12 +261,12 @@ func (s *Service) Start() (err error) {
 	if err != nil {
 		return E.Cause(err, "discover edge")
 	}
-	regions = discovery.FilterByIPVersion(regions, s.edgeIPVersion)
-	edgeAddrs := flattenRegions(regions)
-	if len(edgeAddrs) == 0 {
+	pool := newEdgeAddrPool(regions, s.edgeIPVersion)
+	availableAddrs := pool.availableAddrs()
+	if availableAddrs == 0 {
 		return E.New("no edge addresses available")
 	}
-	if cappedHAConnections := effectiveHAConnections(s.haConnections, len(edgeAddrs)); cappedHAConnections != s.haConnections {
+	if cappedHAConnections := effectiveHAConnections(s.haConnections, availableAddrs); cappedHAConnections != s.haConnections {
 		s.logger.Info("requested ", s.haConnections, " HA connections but only ", cappedHAConnections, " edge addresses are available")
 		s.haConnections = cappedHAConnections
 	}
@@ -275,7 +276,7 @@ func (s *Service) Start() (err error) {
 		s.done.Add(1)
 		stopped := make(chan error, 1)
 		go func() {
-			stopped <- s.superviseConnection(uint8(connIndex), edgeAddrs)
+			stopped <- s.superviseConnection(uint8(connIndex), pool)
 		}()
 		select {
 		case readyConnIndex := <-s.connectedNotify:
@@ -352,12 +353,14 @@ const (
 	backoffBaseTime             = time.Second
 	backoffMaxTime              = 2 * time.Minute
 	firstConnectionReadyTimeout = 15 * time.Second
+	edgePrimaryRetryTimeout     = 10 * time.Minute
 )
 
-func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.EdgeAddr) error {
+func (s *Service) superviseConnection(connIndex uint8, pool *edgeAddrPool) error {
 	defer s.done.Done()
+	defer pool.release(connIndex)
 
-	edgeIndex := initialEdgeAddrIndex(connIndex, len(edgeAddrs))
+	edgeAddr := pool.next(connIndex)
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -365,7 +368,6 @@ func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.Ed
 		default:
 		}
 
-		edgeAddr := edgeAddrs[edgeIndex]
 		tunnelID := s.currentCredentials().TunnelID
 		err := s.safeServeConnection(connIndex, edgeAddr)
 		if err == nil || s.ctx.Err() != nil {
@@ -390,7 +392,7 @@ func (s *Service) superviseConnection(connIndex uint8, edgeAddrs []*discovery.Ed
 		}
 
 		retries, switchedProtocol, switched := s.recordConnectionFailure(connIndex, err)
-		edgeIndex = rotateEdgeAddrIndex(edgeIndex, len(edgeAddrs))
+		edgeAddr = pool.next(connIndex)
 		backoff := backoffDuration(int(retries))
 		retryableErr, isRetryable := E.Cast[*protocol.RetryableError](err)
 		if isRetryable && retryableErr.Delay > 0 {
@@ -609,26 +611,202 @@ func backoffDuration(retries int) time.Duration {
 	return backoff/2 + jitter
 }
 
-func initialEdgeAddrIndex(connIndex uint8, size int) int {
-	if size <= 1 {
-		return 0
-	}
-	return int(connIndex) % size
+type edgeAddrPool struct {
+	access       sync.Mutex
+	regions      []edgeAddrRegion
+	regionCursor int
+	usedBy       map[*discovery.EdgeAddr]uint8
 }
 
-func rotateEdgeAddrIndex(current int, size int) int {
-	if size <= 1 {
-		return 0
-	}
-	return (current + 1) % size
+type edgeAddrRegion struct {
+	primary        edgeAddrSet
+	secondary      edgeAddrSet
+	primaryActive  bool
+	primaryTimeout time.Time
 }
 
-func flattenRegions(regions [][]*discovery.EdgeAddr) []*discovery.EdgeAddr {
-	var result []*discovery.EdgeAddr
+type edgeAddrSet struct {
+	addrs  []*discovery.EdgeAddr
+	cursor int
+}
+
+func newEdgeAddrPool(regions [][]*discovery.EdgeAddr, edgeIPVersion int) *edgeAddrPool {
+	regions = discovery.FilterByIPVersion(regions, edgeIPVersion)
+	poolRegions := make([]edgeAddrRegion, 0, len(regions))
 	for _, region := range regions {
-		result = append(result, region...)
+		if len(region) == 0 {
+			continue
+		}
+		primaryVersion := region[0].IPVersion
+		var primary, secondary []*discovery.EdgeAddr
+		for _, addr := range region {
+			if addr.IPVersion == primaryVersion {
+				primary = append(primary, addr)
+			} else {
+				secondary = append(secondary, addr)
+			}
+		}
+		poolRegions = append(poolRegions, edgeAddrRegion{
+			primary:       edgeAddrSet{addrs: primary},
+			secondary:     edgeAddrSet{addrs: secondary},
+			primaryActive: true,
+		})
 	}
-	return result
+	return &edgeAddrPool{
+		regions: poolRegions,
+		usedBy:  make(map[*discovery.EdgeAddr]uint8),
+	}
+}
+
+func (r *edgeAddrRegion) activeSet() *edgeAddrSet {
+	if r.primaryActive {
+		return &r.primary
+	}
+	return &r.secondary
+}
+
+func (p *edgeAddrPool) availableAddrs() int {
+	p.access.Lock()
+	defer p.access.Unlock()
+	var available int
+	for index := range p.regions {
+		for _, addr := range p.regions[index].activeSet().addrs {
+			if _, inUse := p.usedBy[addr]; !inUse {
+				available++
+			}
+		}
+	}
+	return available
+}
+
+func (p *edgeAddrPool) release(connIndex uint8) {
+	p.access.Lock()
+	defer p.access.Unlock()
+	for addr, owner := range p.usedBy {
+		if owner == connIndex {
+			delete(p.usedBy, addr)
+			return
+		}
+	}
+}
+
+func (p *edgeAddrPool) next(connIndex uint8) *discovery.EdgeAddr {
+	p.access.Lock()
+	defer p.access.Unlock()
+	now := time.Now()
+	var previous *discovery.EdgeAddr
+	for addr, owner := range p.usedBy {
+		if owner == connIndex {
+			previous = addr
+			delete(p.usedBy, addr)
+			break
+		}
+	}
+	failedRegion := -1
+	if previous != nil {
+		for index := range p.regions {
+			region := &p.regions[index]
+			inPrimary := slices.Contains(region.primary.addrs, previous)
+			inSecondary := !inPrimary && slices.Contains(region.secondary.addrs, previous)
+			if !inPrimary && !inSecondary {
+				continue
+			}
+			failedRegion = index
+			if region.primaryActive {
+				if inPrimary && previous.IPVersion == 6 && len(region.secondary.addrs) > 0 {
+					region.primaryActive = false
+					region.primaryTimeout = now.Add(edgePrimaryRetryTimeout)
+				}
+			} else if previous.IPVersion == 4 || !now.Before(region.primaryTimeout) {
+				region.primaryActive = true
+				region.primaryTimeout = time.Time{}
+			}
+			break
+		}
+	}
+	var (
+		selected       *discovery.EdgeAddr
+		selectedSet    *edgeAddrSet
+		selectedIndex  int
+		selectedRegion int
+		selectedUsed   int
+		selectedFailed bool
+	)
+	for offset := range p.regions {
+		regionIndex := (p.regionCursor + offset) % len(p.regions)
+		region := &p.regions[regionIndex]
+		if !region.primaryActive && !region.primaryTimeout.IsZero() && !now.Before(region.primaryTimeout) {
+			region.primaryActive = true
+			region.primaryTimeout = time.Time{}
+		}
+		var used int
+		for _, addr := range region.primary.addrs {
+			if _, inUse := p.usedBy[addr]; inUse {
+				used++
+			}
+		}
+		for _, addr := range region.secondary.addrs {
+			if _, inUse := p.usedBy[addr]; inUse {
+				used++
+			}
+		}
+		active := region.activeSet()
+		var (
+			candidate      *discovery.EdgeAddr
+			candidateIndex int
+		)
+		for addrOffset := range active.addrs {
+			index := (active.cursor + addrOffset) % len(active.addrs)
+			addr := active.addrs[index]
+			if _, inUse := p.usedBy[addr]; !inUse && addr != previous {
+				candidate = addr
+				candidateIndex = index
+				break
+			}
+		}
+		if candidate == nil {
+			continue
+		}
+		fromFailedRegion := regionIndex == failedRegion
+		if selected == nil || used < selectedUsed || (used == selectedUsed && selectedFailed && !fromFailedRegion) {
+			selected = candidate
+			selectedSet = active
+			selectedIndex = candidateIndex
+			selectedRegion = regionIndex
+			selectedUsed = used
+			selectedFailed = fromFailedRegion
+		}
+	}
+	if selected == nil {
+		for offset := range p.regions {
+			regionIndex := (p.regionCursor + offset) % len(p.regions)
+			active := p.regions[regionIndex].activeSet()
+			for addrOffset := range active.addrs {
+				index := (active.cursor + addrOffset) % len(active.addrs)
+				addr := active.addrs[index]
+				if _, inUse := p.usedBy[addr]; !inUse {
+					selected = addr
+					selectedSet = active
+					selectedIndex = index
+					selectedRegion = regionIndex
+					break
+				}
+			}
+			if selected != nil {
+				break
+			}
+		}
+	}
+	if selected == nil {
+		selected = previous
+	} else {
+		selectedSet.cursor = (selectedIndex + 1) % len(selectedSet.addrs)
+		p.regionCursor = (selectedRegion + 1) % len(p.regions)
+	}
+	if selected != nil {
+		p.usedBy[selected] = connIndex
+	}
+	return selected
 }
 
 func effectiveHAConnections(requested, available int) int {
