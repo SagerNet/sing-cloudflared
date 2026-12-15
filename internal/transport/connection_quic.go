@@ -71,6 +71,7 @@ type QuicStreamHandle interface {
 	io.Reader
 	io.Writer
 	io.Closer
+	Context() context.Context
 	CancelRead(code quic.StreamErrorCode)
 	CancelWrite(code quic.StreamErrorCode)
 	SetWriteDeadline(t time.Time) error
@@ -271,7 +272,10 @@ func (q *QUICConnection) handleStream(ctx context.Context, stream QuicStreamHand
 			stream.CancelWrite(0)
 			return
 		}
-		handler.HandleDataStream(ctx, &nopCloserReadWriter{ReadWriteCloser: rwc}, request, q.connIndex)
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(stream.Context(), cancel)()
+		handler.HandleDataStream(streamCtx, &nopCloserReadWriter{ReadWriteCloser: rwc}, request, q.connIndex)
 
 	case protocol.StreamTypeRPC:
 		handler.HandleRPCStreamWithSender(ctx, rwc, q.connIndex, q)

@@ -9,45 +9,25 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-type routedPipeTCPOptions struct {
-	timeout     time.Duration
-	onHandshake func(net.Conn)
-}
-
-func (s *Service) dialRouterTCPWithMetadata(ctx context.Context, destination M.Socksaddr, options routedPipeTCPOptions) (net.Conn, func(), error) {
-	dialCtx := ctx
-	var cancel context.CancelFunc
-	if options.timeout > 0 {
-		dialCtx, cancel = context.WithTimeout(ctx, options.timeout)
+func (s *Service) dialRouterTCP(ctx context.Context, destination M.Socksaddr, connectTimeout time.Duration, keepAlive time.Duration) (net.Conn, error) {
+	if connectTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, connectTimeout)
+		defer cancel()
 	}
-	conn, err := s.connectionDialer.DialContext(dialCtx, N.NetworkTCP, destination)
-	if cancel != nil {
-		cancel()
-	}
+	conn, err := s.connectionDialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil {
-		return nil, func() {}, err
+		return nil, err
 	}
-	if options.onHandshake != nil {
-		options.onHandshake(conn)
+	if keepAlive > 0 {
+		tcpConn, isTCPConn := conn.(interface {
+			SetKeepAlive(bool) error
+			SetKeepAlivePeriod(time.Duration) error
+		})
+		if isTCPConn {
+			_ = tcpConn.SetKeepAlive(true)
+			_ = tcpConn.SetKeepAlivePeriod(keepAlive)
+		}
 	}
-	return conn, func() { conn.Close() }, nil
-}
-
-func applyTCPKeepAlive(conn net.Conn, keepAlive time.Duration) error {
-	if keepAlive <= 0 {
-		return nil
-	}
-	type keepAliveConn interface {
-		SetKeepAlive(bool) error
-		SetKeepAlivePeriod(time.Duration) error
-	}
-	tcpConn, ok := conn.(keepAliveConn)
-	if !ok {
-		return nil
-	}
-	err := tcpConn.SetKeepAlive(true)
-	if err != nil {
-		return err
-	}
-	return tcpConn.SetKeepAlivePeriod(keepAlive)
+	return conn, nil
 }

@@ -39,7 +39,7 @@ func (s *Service) handleBastionStream(ctx context.Context, stream io.ReadWriteCl
 		respWriter.WriteResponse(err, nil)
 		return
 	}
-	s.handleRouterBackedStream(ctx, stream, respWriter, request, M.ParseSocksaddr(destination), service.OriginRequest.ProxyType)
+	s.handleRouterBackedStream(ctx, stream, respWriter, request, M.ParseSocksaddr(destination), service.OriginRequest)
 }
 
 func (s *Service) handleStreamService(ctx context.Context, stream io.ReadWriteCloser, respWriter protocol.ConnectResponseWriter, request *protocol.ConnectRequest, service config.ResolvedService) {
@@ -47,16 +47,16 @@ func (s *Service) handleStreamService(ctx context.Context, stream io.ReadWriteCl
 		respWriter.WriteResponse(E.New("address ", streamServiceHostname(service), ": missing port in address"), nil)
 		return
 	}
-	s.handleRouterBackedStream(ctx, stream, respWriter, request, service.Destination, service.OriginRequest.ProxyType)
+	s.handleRouterBackedStream(ctx, stream, respWriter, request, service.Destination, service.OriginRequest)
 }
 
-func (s *Service) handleRouterBackedStream(ctx context.Context, stream io.ReadWriteCloser, respWriter protocol.ConnectResponseWriter, request *protocol.ConnectRequest, destination M.Socksaddr, proxyType string) {
-	targetConn, cleanup, err := s.dialRouterTCP(ctx, destination)
+func (s *Service) handleRouterBackedStream(ctx context.Context, stream io.ReadWriteCloser, respWriter protocol.ConnectResponseWriter, request *protocol.ConnectRequest, destination M.Socksaddr, originRequest config.OriginRequestConfig) {
+	targetConn, err := s.dialRouterTCP(ctx, destination, originRequest.ConnectTimeout, originRequest.TCPKeepAlive)
 	if err != nil {
 		respWriter.WriteResponse(err, nil)
 		return
 	}
-	defer cleanup()
+	defer targetConn.Close()
 
 	err = respWriter.WriteResponse(nil, encodeResponseHeaders(http.StatusSwitchingProtocols, websocketResponseHeaders(request)))
 	if err != nil {
@@ -66,7 +66,7 @@ func (s *Service) handleRouterBackedStream(ctx context.Context, stream io.ReadWr
 
 	wsConn := transport.NewWebsocketConn(newStreamConn(stream), ws.StateServerSide)
 	defer wsConn.Close()
-	if isSocksProxyType(proxyType) {
+	if isSocksProxyType(originRequest.ProxyType) {
 		err = serveFixedSocksStream(ctx, wsConn, targetConn)
 		if err != nil && !E.IsClosedOrCanceled(err) {
 			s.logger.DebugContext(ctx, "socks-over-websocket stream closed: ", err)
@@ -156,10 +156,6 @@ func streamServiceHostname(service config.ResolvedService) string {
 	return service.Destination.AddrString()
 }
 
-func (s *Service) dialRouterTCP(ctx context.Context, destination M.Socksaddr) (net.Conn, func(), error) {
-	return s.dialRouterTCPWithMetadata(ctx, destination, routedPipeTCPOptions{})
-}
-
 func (s *Service) serveSocksProxy(ctx context.Context, conn net.Conn, policy *config.IPRulePolicy) error {
 	destination, err := readSocksHandshake(conn)
 	if err != nil {
@@ -174,12 +170,12 @@ func (s *Service) serveSocksProxy(ctx context.Context, conn net.Conn, policy *co
 		_ = writeSocksReply(conn, socksReplyRuleFailure)
 		return E.New("connect to ", destination, " denied by ip_rules")
 	}
-	targetConn, cleanup, err := s.dialRouterTCP(ctx, destination)
+	targetConn, err := s.dialRouterTCP(ctx, destination, 0, 0)
 	if err != nil {
 		_ = writeSocksReply(conn, socksReplyForDialError(err))
 		return err
 	}
-	defer cleanup()
+	defer targetConn.Close()
 
 	err = writeSocksReply(conn, socksReplySuccess)
 	if err != nil {
